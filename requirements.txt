@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+httpx
+stripe
+qrcode[pil]
+pydantic
