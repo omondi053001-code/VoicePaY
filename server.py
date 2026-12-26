@@ -4,6 +4,8 @@ import base64
 import sqlite3
 from datetime import datetime
 import httpx
+import psycopg
+from psycopg.rows import dict_row
 import stripe
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,7 +13,7 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(
     title="OmniPay Unified Payment Orchestrator",
-    version="1.0.0",
+    version="1.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
 )
@@ -24,7 +26,7 @@ app.add_middleware(
 )
 
 # ==============================================================================
-# CONFIGURATION (Safe for GitHub; set real values in Render Environment Variables)
+# CONFIGURATION
 # ==============================================================================
 MPESA_ENV = os.getenv("MPESA_ENV", "sandbox")
 _MPESA_SUBDOMAIN = "sandbox" if MPESA_ENV == "sandbox" else "api"
@@ -39,24 +41,66 @@ PUBLIC_CALLBACK_URL = os.getenv("PUBLIC_CALLBACK_URL", "http://localhost:8000")
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY", "sk_test_placeholder")
 
 # ==============================================================================
-# PERSISTENT SQLITE DATABASE
+# PERMANENT POSTGRESQL (CLOUD) WITH SQLITE FALLBACK (LOCAL)
 # ==============================================================================
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
 DB_PATH = os.getenv("DB_PATH", "omnipay_ledger.db")
 
 def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS transactions (
-                tx_id TEXT PRIMARY KEY,
-                rail TEXT NOT NULL,
-                status TEXT NOT NULL,
-                phone TEXT,
-                amount REAL NOT NULL,
-                currency TEXT DEFAULT 'KES',
-                raw_json TEXT,
-                created_at TEXT NOT NULL
+    create_sql = """
+        CREATE TABLE IF NOT EXISTS transactions (
+            tx_id TEXT PRIMARY KEY,
+            rail TEXT NOT NULL,
+            status TEXT NOT NULL,
+            phone TEXT,
+            amount DOUBLE PRECISION NOT NULL,
+            currency TEXT DEFAULT 'KES',
+            raw_json TEXT,
+            created_at TEXT NOT NULL
+        )
+    """
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL) as conn:
+            conn.execute(create_sql)
+    else:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(create_sql)
+
+def save_tx(tx_id: str, rail: str, status: str, phone: str | None, amount: float, currency: str, raw_json: str):
+    now = datetime.utcnow().isoformat()
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL) as conn:
+            conn.execute(
+                """
+                INSERT INTO transactions (tx_id, rail, status, phone, amount, currency, raw_json, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tx_id) DO UPDATE SET status = EXCLUDED.status, raw_json = EXCLUDED.raw_json
+                """,
+                (tx_id, rail, status, phone, amount, currency, raw_json, now),
             )
-        """)
+    else:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO transactions (tx_id, rail, status, phone, amount, currency, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (tx_id, rail, status, phone, amount, currency, raw_json, now),
+            )
+
+def update_tx_status(tx_id: str, status: str, raw_json: str):
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL) as conn:
+            conn.execute(
+                "UPDATE transactions SET status = %s, raw_json = %s WHERE tx_id = %s",
+                (status, raw_json, tx_id),
+            )
+    else:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "UPDATE transactions SET status = ?, raw_json = ? WHERE tx_id = ?",
+                (status, raw_json, tx_id),
+            )
 
 init_db()
 
@@ -107,8 +151,8 @@ async def health_check():
     return {
         "status": "online",
         "service": "OmniPay Voice Wallet API",
+        "database": "postgresql" if DATABASE_URL else "sqlite",
         "mpesa_env": MPESA_ENV,
-        "mpesa_base": MPESA_BASE,
         "callback_url": PUBLIC_CALLBACK_URL,
     }
 
@@ -145,20 +189,7 @@ async def trigger_mpesa_stk_push(payload: MpesaStkRequest):
             raise HTTPException(status_code=response.status_code, detail=data)
 
         checkout_id = data.get("CheckoutRequestID", timestamp)
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO transactions (tx_id, rail, status, phone, amount, currency, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    checkout_id,
-                    "MPESA",
-                    "PENDING",
-                    payload.phone_number,
-                    payload.amount,
-                    "KES",
-                    json.dumps(data),
-                    datetime.utcnow().isoformat(),
-                ),
-            )
+        save_tx(checkout_id, "MPESA", "PENDING", payload.phone_number, payload.amount, "KES", json.dumps(data))
         return data
 
 @app.post("/api/v1/mpesa/callback")
@@ -169,11 +200,7 @@ async def mpesa_callback(body: dict):
 
     if checkout_id:
         new_status = "SUCCESS" if result_code == 0 else "FAILED"
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "UPDATE transactions SET status = ?, raw_json = ? WHERE tx_id = ?",
-                (new_status, json.dumps(stk_callback), checkout_id),
-            )
+        update_tx_status(checkout_id, new_status, json.dumps(stk_callback))
 
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
@@ -185,20 +212,15 @@ async def create_stripe_intent(payload: StripeIntentRequest):
             currency=payload.currency,
             description=payload.description,
         )
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO transactions (tx_id, rail, status, phone, amount, currency, raw_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    intent.id,
-                    "STRIPE",
-                    intent.status,
-                    None,
-                    payload.amount_cents / 100.0,
-                    payload.currency.upper(),
-                    json.dumps({"id": intent.id, "status": intent.status}),
-                    datetime.utcnow().isoformat(),
-                ),
-            )
+        save_tx(
+            intent.id,
+            "STRIPE",
+            intent.status,
+            None,
+            payload.amount_cents / 100.0,
+            payload.currency.upper(),
+            json.dumps({"id": intent.id, "status": intent.status}),
+        )
         return {"client_secret": intent.client_secret, "id": intent.id}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -210,9 +232,12 @@ async def generate_qr_payload(payload: QrPayloadRequest):
 
 @app.get("/api/v1/ledger")
 async def get_ledger():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT * FROM transactions ORDER BY created_at DESC"
-        ).fetchall()
-        return {"transactions": [dict(row) for row in rows]}
+    if DATABASE_URL:
+        with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+            rows = conn.execute("SELECT * FROM transactions ORDER BY created_at DESC").fetchall()
+            return {"transactions": rows}
+    else:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM transactions ORDER BY created_at DESC").fetchall()
+            return {"transactions": [dict(row) for row in rows]}

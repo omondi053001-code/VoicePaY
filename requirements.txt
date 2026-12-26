@@ -4,3 +4,4 @@ httpx
 stripe
 qrcode[pil]
 pydantic
+psycopg[binary]
